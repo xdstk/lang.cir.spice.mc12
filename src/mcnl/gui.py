@@ -47,7 +47,9 @@ DEFAULTS = {"base": "Qwen/Qwen3.5-4B", "adapter": _M1, "trained_on": _M1_TRAINED
             "real_opamp": True}  # реальный ОУ на чертеже по умолчанию (решение автора 16.11.2026)
 MODE_NAMES = {1: "перевод описания", 2: "подбор номиналов"}
 QWEN, BASELINE = "Qwen3.5-4B (локально)", "baseline (проверка окна)"
-LLAMA = "Qwen3.5-4B (процессор)"  # та же модель через llama.cpp: без видеокарты и без torch (переносная версия)
+LLAMA = "Qwen3.5-4B (llama.cpp)"  # та же модель через llama.cpp, без torch (переносная версия): считает на дискретной
+# видеокарте, если она есть, иначе на процессоре; на чём именно - строка состояния (25.11.2026: было «(процессор)»,
+# а модель считала на видеокарте)
 
 
 def translator_choices(root=None, torch_installed=None):
@@ -361,6 +363,32 @@ LAMP = {"loading": ("#b4b2a9", "загрузка…"), "ready": ("#2e9e44", "г�
 LAMP_BLINK = "#e4e2db"  # второй цвет мигания при загрузке
 
 
+ERRORS = OUT / "errors.log"  # ошибки загрузки и запуска - чтобы их можно было прислать (переносная версия)
+
+
+def log_error(text, path=None):
+    """Строка в журнал ошибок с датой; не записался - не страшно, окно работает дальше."""
+    path = Path(path or ERRORS)
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with open(path, "a", encoding="utf-8") as f:
+            f.write(time.strftime("%Y-%m-%d %H:%M:%S ") + text.rstrip() + "\n")
+    except OSError:
+        pass
+    return path
+
+
+def report_error(text, root=None):
+    """Ошибка, после которой программа не работает: в журнал и окном с текстом (строку состояния легко не заметить -
+    так было на ПК научного руководителя 25.11.2026)."""
+    path = log_error(text)
+    try:
+        from tkinter import messagebox
+        messagebox.showerror("mcnl - ошибка", f"{text}\n\nТекст ошибки сохранён в файл:\n{path}", parent=root)
+    except Exception:  # noqa: BLE001 - окно сообщения не должно ронять программу
+        pass
+
+
 def lamp_state(name, loaded, loading, errors, busy):
     """Состояние индикатора для выбранного переводчика name: ключ LAMP. busy - сколько запросов в очереди и в работе."""
     if name in errors and name not in loading:
@@ -554,7 +582,7 @@ class Window:
             self.loading.add(name)
             self.load_errors.pop(name, None)
             self.status.set(f"{name}: загрузка…" + (" (модель грузится около 30-45 с)" if name == QWEN else
-                                                     " (модель грузится; ответ на процессоре - до минуты)" if name == LLAMA else ""))
+                                                     " (модель грузится; ответ на процессоре - до минуты, на видеокарте - секунды)" if name == LLAMA else ""))
             threading.Thread(target=self._load_task, args=(name,), daemon=True).start()  # не ждёт запросов в очереди
         self._update_lamp()
 
@@ -750,6 +778,7 @@ class Window:
                     self.loading.discard(name)
                     self.load_errors[name] = data
                     self.status.set(f"{name} не загрузился: {data}")
+                    report_error(f"{name} не загрузился: {data}", self.root)
                 elif kind == "started":
                     self.status.set(f"Перевод запроса ({name}) и расчёт в MC12…")
                 elif kind == "error":
@@ -1035,8 +1064,19 @@ def main():
         ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("mcnl.gui")
     except (AttributeError, OSError):
         pass
-    root = tk.Tk()
-    Window(root)
+    try:
+        root = tk.Tk()
+        Window(root)
+    except Exception:  # pythonw без консоли: без этого сбой при запуске не виден вовсе
+        import traceback
+        path = log_error("сбой при запуске окна:\n" + traceback.format_exc())
+        try:
+            import ctypes
+            ctypes.windll.user32.MessageBoxW(None, f"Программа не запустилась. Текст ошибки - в файле\n{path}",
+                                             "mcnl - ошибка", 0x10)
+        except (AttributeError, OSError):
+            pass
+        raise
     root.mainloop()
 
 

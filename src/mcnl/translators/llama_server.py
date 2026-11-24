@@ -13,6 +13,7 @@ load("llama", server="…/llama-server.exe", model="…/m1.gguf", model_mode2="�
 """
 import atexit
 import json
+import os
 import re
 import socket
 import subprocess
@@ -26,6 +27,48 @@ from mcnl.hf_runtime import MAX_NEW_TOKENS
 from mcnl.translators import Translator
 
 END = "<|im_end|>"
+SYSTEM32 = Path(os.environ.get("SystemRoot", r"C:\Windows")) / "System32"
+# Библиотеки времени выполнения Microsoft Visual C++, без которых сборки llama.cpp (MSVC) не запускаются. На чистой
+# Windows их нет: переносная версия кладёт их рядом с llama-server (portable.py). На ПК научного руководителя
+# (25.11.2026) без них Windows показала окно «отсутствует ...dll» и программа не заработала.
+VC_RUNTIME = ("msvcp140.dll", "vcruntime140.dll", "vcruntime140_1.dll")
+EXIT_CODES = {
+    0xC0000135: "не найдена библиотека DLL - нет пакета Microsoft Visual C++ 2015-2022 (x64) или драйвера Vulkan",
+    0xC000001D: "процессор не поддерживает команды этой сборки llama.cpp",
+    0xC0000017: "не хватает памяти",
+    0xC0000005: "нарушение доступа к памяти",
+    0xC0000409: "аварийное завершение программы",
+}
+
+
+def exit_reason(code):
+    """Код завершения llama-server -> текст для окна: коды Windows вида 0xC0000135 - с расшифровкой."""
+    if code is None:
+        return "процесс не завершился"
+    c = code & 0xFFFFFFFF
+    return f"код {code}" + (f" (0x{c:08X}: {EXIT_CODES[c]})" if c in EXIT_CODES else "")
+
+
+def missing_dlls(exe, names=VC_RUNTIME, system=SYSTEM32):
+    """Библиотеки, которых нет ни рядом с exe, ни в системной папке Windows."""
+    folder = Path(exe).parent
+    return [n for n in names if not (folder / n).is_file() and not (Path(system) / n).is_file()]
+
+
+def vulkan_runtime(system=SYSTEM32):
+    """Есть ли загрузчик Vulkan (ставится с драйвером видеокарты). Без него сборка с Vulkan не стартует."""
+    return (Path(system) / "vulkan-1.dll").is_file()
+
+
+def quiet_loader_errors():
+    """Ошибка загрузки DLL у дочерних процессов - без системного окна: режим ошибок наследуется, процесс завершается
+    с кодом 0xC0000135, а причину пишет окно программы (exit_reason). Иначе Windows показывает своё окно и ждёт OK."""
+    try:
+        import ctypes
+        k32 = ctypes.windll.kernel32
+        k32.SetErrorMode(k32.GetErrorMode() | 0x0001 | 0x8000)  # SEM_FAILCRITICALERRORS | SEM_NOOPENFILEERRORBOX
+    except (ImportError, AttributeError, OSError):
+        pass
 
 
 def chat_text(system, prompt):
@@ -79,9 +122,13 @@ def kill_with_parent(proc):
 DISCRETE = re.compile(r"nvidia|geforce|quadro|tesla|\brtx\b|radeon\s*(rx|pro)|arc\(tm\)\s*a\d|\barc\s*a\d", re.I)
 
 
-def pick_device(server_gpu, timeout=60):
+def pick_device(server_gpu, timeout=60, system=SYSTEM32):
     """Устройство для -dev из списка сборки Vulkan (--list-devices, около 1 с) -> ("VulkanN", имя) первой дискретной
-    видеокарты или None (её нет, нет драйвера Vulkan, сборка не запустилась)."""
+    видеокарты или None (её нет, нет драйвера Vulkan, сборка не запустилась). Без загрузчика Vulkan или библиотек
+    Visual C++ сборка не запускается вовсе (раньше Windows показывала окно «отсутствует vulkan-1.dll»)."""
+    if not vulkan_runtime(system) or missing_dlls(server_gpu, system=system):
+        return None
+    quiet_loader_errors()
     try:
         out = subprocess.run([str(server_gpu), "--list-devices"], capture_output=True, text=True, errors="replace",
                              timeout=timeout, cwd=str(Path(server_gpu).parent),
@@ -122,6 +169,7 @@ class LlamaServer(Translator):
         # контекст - меньше памяти на слабом ПК
         if output_format != "netlist":
             raise ValueError("llama-server: только формат netlist")
+        quiet_loader_errors()
         for p in (server, model, model_mode2):
             if p and not Path(p).is_file():
                 raise FileNotFoundError(f"нет файла {p}")
@@ -167,6 +215,11 @@ class LlamaServer(Translator):
         if self.current == path and self.proc is not None and self.proc.poll() is None:
             return
         self.close()
+        missing = missing_dlls(self.server)
+        if missing:
+            raise RuntimeError(f"нет библиотек {', '.join(missing)} ни рядом с llama-server, ни в Windows: установите "
+                               f"распространяемый пакет Microsoft Visual C++ 2015-2022 (x64) или возьмите свежую сборку "
+                               f"переносной версии")
         port = free_port()
         args = [self.server, "-m", path, "--host", "127.0.0.1", "--port", str(port), "-c", str(self.ctx),
                 "-np", "1", "--no-webui"]
@@ -189,7 +242,7 @@ class LlamaServer(Translator):
             if self.proc.poll() is not None:
                 code = self.proc.returncode
                 self.proc = self.current = None
-                raise RuntimeError(f"llama-server завершился с кодом {code}" + (f"; журнал: {self.log}" if self.log else ""))
+                raise RuntimeError(f"llama-server завершился: {exit_reason(code)}" + (f"; журнал: {self.log}" if self.log else ""))
             try:
                 with urllib.request.urlopen(self.url + "/health", timeout=5) as r:
                     if r.status == 200:

@@ -81,6 +81,55 @@ class Device(unittest.TestCase):
         self.assertEqual(tr.device, "процессор")
 
 
+class CleanWindows(unittest.TestCase):
+    """Переносная версия на ПК без пакета Visual C++ и без драйвера Vulkan (ПК научного руководителя, 25.11.2026:
+    Windows показала окно «отсутствует ...dll», программа не заработала)."""
+
+    def setUp(self):
+        self.work = WORK / "clean"
+        shutil.rmtree(self.work, ignore_errors=True)
+        (self.work / "sys").mkdir(parents=True)
+        (self.work / "app").mkdir()
+        (self.work / "app" / "llama-server.exe").write_bytes(b"")
+
+    def test_exit_reason(self):
+        self.assertIn("DLL", llama_server.exit_reason(3221225781))   # 0xC0000135 без знака
+        self.assertIn("DLL", llama_server.exit_reason(-1073741515))  # то же со знаком
+        self.assertEqual(llama_server.exit_reason(1), "код 1")
+
+    def test_missing_dlls(self):
+        exe = self.work / "app" / "llama-server.exe"
+        self.assertEqual(llama_server.missing_dlls(exe, system=self.work / "sys"), list(llama_server.VC_RUNTIME))
+        (self.work / "sys" / "msvcp140.dll").write_bytes(b"")  # в системе
+        for name in llama_server.VC_RUNTIME[1:]:  # рядом с exe
+            (self.work / "app" / name).write_bytes(b"")
+        self.assertEqual(llama_server.missing_dlls(exe, system=self.work / "sys"), [])
+
+    def test_no_vulkan_no_gpu_probe(self):
+        """Без загрузчика Vulkan сборка с Vulkan не запускается вовсе - иначе системное окно «нет vulkan-1.dll»."""
+        from unittest import mock
+        with mock.patch.object(llama_server.subprocess, "run") as run:
+            self.assertIsNone(llama_server.pick_device(self.work / "app" / "llama-server.exe", system=self.work / "sys"))
+            run.assert_not_called()
+
+    @unittest.skipUnless(sys.platform == "win32", "PE-файлы Windows")
+    def test_missing_imports(self):
+        """Проверка сборки по таблице импорта: python.exe без своей python3xx.dll и vcruntime140.dll рядом."""
+        from mcnl import portable
+        exe = Path(sys.executable)
+        imports = portable.pe_imports(exe)
+        self.assertIn("kernel32.dll", imports)
+        shutil.copy2(exe, self.work / "app" / "python.exe")
+        miss = portable.missing_imports(self.work / "app")
+        self.assertIn("python.exe", miss)
+        self.assertTrue(any(d.startswith("python3") for d in miss["python.exe"]), miss)
+        self.assertIn("vcruntime140.dll", miss["python.exe"])
+
+    def test_log_error(self):
+        path = gui.log_error("проба", self.work / "errors.log")
+        self.assertIn("проба", path.read_text(encoding="utf-8"))
+
+
 class Runtime(unittest.TestCase):
     def setUp(self):
         shutil.rmtree(WORK, ignore_errors=True)

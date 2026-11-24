@@ -11,6 +11,7 @@
     src, data    - код и нужные ему данные (справочник, шаблоны .CIR, словарь ролей)
     out/         - рабочие файлы окна (создаются при запуске)
     llama/       - llama-server.exe и его библиотеки (llama.cpp, процессор; вариант под процессор выбирается сам)
+                   и библиотеки Visual C++ (msvcp140, vcruntime140, vcruntime140_1): на чистой Windows их нет
     llama-vk/    - то же с Vulkan: берётся, только если есть дискретная видеокарта (llama_server.pick_device)
     models/      - модели режимов в GGUF (база Qwen3.5-4B с влитым адаптером) и models.json
     MC12/        - Micro-Cap 12 без mcap.dat: без него MC12 ищет библиотеки в своей папке (проверено 17.11.2026 -
@@ -21,9 +22,13 @@ mc12run.DEFAULT_EXES (<корень>/MC12 раньше C:\\MC12). Torch в пе�
 import argparse
 import json
 import shutil
+import struct
 import sys
 import time
 from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from mcnl.translators.llama_server import SYSTEM32, VC_RUNTIME  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[2]
 DATA = ["handbook", "cir_templates.cir", "roles_ru.json"]  # всё, что читает программа (gui, app, spice2cir, baseline)
@@ -31,6 +36,11 @@ PY_SKIP = {"site-packages", "test", "idlelib", "ensurepip", "venv", "__pycache__
 PY_TOP_SKIP = {"Doc", "include", "libs", "Scripts", "Tools", "NEWS.txt"}
 MC12_SKIP = {"mcap.dat", "Logs", "clipboard.dat"}  # настройки с путями C:\MC12, журналы, буфер обмена владельца
 LLAMA_KEEP = ("llama-server.exe",)  # и все .dll рядом
+# Библиотеки, которые есть в любой Windows 10/11 (и загрузчик Vulkan - с драйвером видеокарты; сборка Vulkan без него
+# не запускается - llama_server.pick_device). Остальное, что импортируют llama-server и его DLL, должно лежать рядом.
+WINDOWS_DLLS = {"kernel32.dll", "user32.dll", "advapi32.dll", "ws2_32.dll", "shell32.dll", "ole32.dll", "oleaut32.dll",
+                "crypt32.dll", "psapi.dll", "bcrypt.dll", "ntdll.dll", "gdi32.dll", "shlwapi.dll", "version.dll",
+                "iphlpapi.dll", "dbghelp.dll", "secur32.dll", "winmm.dll", "comdlg32.dll", "vulkan-1.dll"}
 # для README: замеры на i5-10300H без видеокарты (docs/program.md, «Переносная версия»)
 RAM_GB = "5"
 ANSWER_TIME = "10-30 с на современном ПК и 1-3 мин на старом (без AVX)"
@@ -51,6 +61,49 @@ def _copytree(src, dst, skip=frozenset(), top_skip=frozenset()):
             out |= {n for n in names if n in top_skip}
         return out
     shutil.copytree(src, dst, ignore=ignore, dirs_exist_ok=True)
+
+
+def pe_imports(path):
+    """Имена DLL из таблиц импорта (обычной и отложенной) файла PE (.exe, .dll) - без сторонних библиотек."""
+    b = Path(path).read_bytes()
+    if len(b) < 64 or b[:2] != b"MZ":
+        return []  # не PE
+    pe = struct.unpack_from("<I", b, 0x3C)[0]
+    if b[pe:pe + 4] != b"PE\0\0":
+        return []
+    nsec, optsize = struct.unpack_from("<H", b, pe + 6)[0], struct.unpack_from("<H", b, pe + 20)[0]
+    opt = pe + 24
+    dd = opt + (112 if struct.unpack_from("<H", b, opt)[0] == 0x20B else 96)
+    secs = [struct.unpack_from("<IIII", b, opt + optsize + 40 * i + 8) for i in range(nsec)]  # vsize, va, rawsize, raw
+
+    def off(rva):
+        for vsize, va, rawsize, raw in secs:
+            if va <= rva < va + max(vsize, rawsize):
+                return rva - va + raw
+        return None
+    out = []
+    for idx, step, name_at in ((1, 20, 12), (13, 32, 4)):
+        o = off(struct.unpack_from("<I", b, dd + 8 * idx)[0] or 0xFFFFFFFF)
+        while o is not None:
+            n = off(struct.unpack_from("<I", b, o + name_at)[0] or 0xFFFFFFFF)
+            if n is None:
+                break
+            out.append(b[n:b.index(b"\0", n)].decode("ascii", "replace").lower())
+            o += step
+    return out
+
+
+def missing_imports(folder):
+    """{файл: [DLL]} - чего не хватит на чистой Windows: не рядом, не api-ms-win-*, не из WINDOWS_DLLS."""
+    folder = Path(folder)
+    here = {f.name.lower() for f in folder.iterdir()}
+    out = {}
+    for f in folder.iterdir():
+        if f.suffix.lower() in (".exe", ".dll"):
+            miss = [d for d in pe_imports(f) if d not in here and d not in WINDOWS_DLLS and not d.startswith("api-ms-win-")]
+            if miss:
+                out[f.name] = miss
+    return out
 
 
 def build(out, quant="Q4_K_M", python=None, mc12=r"C:\MC12", gguf=None, server=None, server_gpu=None, log=print):
@@ -86,6 +139,12 @@ def build(out, quant="Q4_K_M", python=None, mc12=r"C:\MC12", gguf=None, server=N
         for f in src_dir.iterdir():
             if f.suffix.lower() == ".dll" or f.name in LLAMA_KEEP or f.name.startswith("LICENSE"):
                 shutil.copy2(f, lla / f.name)
+        for name in VC_RUNTIME:  # рядом с llama-server: каталог программы Windows просматривает раньше системного
+            if not (lla / name).is_file():
+                shutil.copy2(SYSTEM32 / name, lla / name)
+        miss = missing_imports(lla)
+        if miss:
+            raise RuntimeError(f"{dst_name}: на чистой Windows не хватит библиотек: {miss}")
     log("модели", quant)
     mod = out / "app" / "models"
     mod.mkdir()
